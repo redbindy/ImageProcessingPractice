@@ -6,7 +6,7 @@ constexpr float DEFAULLT_GAMMA_SCALER_F = 1.f;
 ImageProcessor::ImageProcessor()
     : mOriginalImage()
     , mBufferedImage()
-    , mNormalizedPixels(nullptr)
+    , mpNormalizedPixels(nullptr)
     , mResultImage()
     , mBrightnessRatio(DEFAULT_BRIGHTNESS_RATIO_F)
     , mGammaScaler(DEFAULT_BRIGHTNESS_RATIO_F)
@@ -20,7 +20,7 @@ ImageProcessor::~ImageProcessor()
 {
     ImPlot::DestroyContext();
 
-    delete[] mNormalizedPixels;
+    delete[] mpNormalizedPixels;
 }
 
 Image& ImageProcessor::GetProcessedImage()
@@ -69,6 +69,7 @@ void ImageProcessor::Update()
     ProcessingFunc processingFuncs[] = {
         &ImageProcessor::normalize,
         &ImageProcessor::modifyBrightness,
+        &ImageProcessor::transformFourier,
         &ImageProcessor::storeResult
     };
 
@@ -85,9 +86,9 @@ void ImageProcessor::RegisterImage(Image&& other)
     mOriginalImage = std::move(other);
     mBufferedImage = mOriginalImage;
 
-    delete[] mNormalizedPixels;
+    delete[] mpNormalizedPixels;
 
-    mNormalizedPixels = new PixelF[mOriginalImage.Width * mOriginalImage.Height];
+    mpNormalizedPixels = new PixelF[mOriginalImage.Width * mOriginalImage.Height];
 
     const UIFlags tmpFlags = mFlags;
     mFlags.flags = EUIConstant::NONE;
@@ -141,7 +142,7 @@ void ImageProcessor::DrawControlPanel()
             nextFlags.bits.equalization = false;
             nextFlags.bits.matching = false;
 
-            mDirtyFlags.partition.histogramProcessing += ImGui::RadioButton("None", reinterpret_cast<int*>(&mFlags), nextFlags.flags);
+            mDirtyFlags.partition.histogramProcessing += ImGui::RadioButton("Original", reinterpret_cast<int*>(&mFlags), nextFlags.flags);
             ImGui::SameLine();
 
             nextFlags.bits.equalization = true;
@@ -156,13 +157,27 @@ void ImageProcessor::DrawControlPanel()
         ImGui::SeparatorText("Adjustment");
         ImGui::BeginGroup();
         {
-            mDirtyFlags.partition.restoring = ImGui::Button("Restore Defaults");
+            mDirtyFlags.bits.restoring = ImGui::Button("Restore Defaults");
 
             ImGui::Text("Brightness");
-            mDirtyFlags.partition.adjustment += ImGui::SliderFloat("[0, 2] * 100%", &mBrightnessRatio, 0, 2.f, "%.2f");
+            mDirtyFlags.bits.adjustment |= ImGui::SliderFloat("[0, 2] * 100%", &mBrightnessRatio, 0, 2.f, "%.2f");
 
             ImGui::Text("Gamma");
-            mDirtyFlags.partition.adjustment += ImGui::SliderFloat("[0.04, 25]", &mGammaScaler, 0.04f, 25.f, "%.3f");
+            mDirtyFlags.bits.adjustment |= ImGui::SliderFloat("[0.04, 25]", &mGammaScaler, 0.04f, 25.f, "%.3f");
+        }
+        ImGui::EndGroup();
+
+        ImGui::SeparatorText("Transform");
+        ImGui::BeginGroup();
+        {
+            UIFlags nextFlags = mFlags;
+            nextFlags.bits.fourier = false;
+
+            mDirtyFlags.partition.transform += ImGui::RadioButton("None", reinterpret_cast<int*>(&mFlags.flags), nextFlags.flags);
+            ImGui::SameLine();
+
+            nextFlags.bits.fourier = true;
+            mDirtyFlags.bits.fourier |= ImGui::RadioButton("Fourier", reinterpret_cast<int*>(&mFlags.flags), nextFlags.flags);
         }
         ImGui::EndGroup();
     }
@@ -287,7 +302,7 @@ void ImageProcessor::normalize()
     {
         const Pixel& pixel = mBufferedImage.pRawPixels[i];
 
-        PixelF& normalizedPixel = mNormalizedPixels[i];
+        PixelF& normalizedPixel = mpNormalizedPixels[i];
         for (int color = 0; color < COLOR_COUNT; ++color)
         {
             normalizedPixel.subPixels[color] = pixel.subPixels[color] * NORMALIZER_F;
@@ -309,7 +324,7 @@ void ImageProcessor::modifyBrightness()
     {
         for (int i = 0; i < mBufferedImage.Width * mBufferedImage.Height; ++i)
         {
-            PixelF& pixel = mNormalizedPixels[i];
+            PixelF& pixel = mpNormalizedPixels[i];
 
             for (int color = 0; color < COLOR_COUNT; ++color)
             {
@@ -321,11 +336,99 @@ void ImageProcessor::modifyBrightness()
     }
 }
 
+void ImageProcessor::transformFourier()
+{
+    if (!mFlags.bits.fourier)
+    {
+        return;
+    }
+
+    constexpr float PI = 3.141592f;
+
+    const int pixelCount = mBufferedImage.Width * mBufferedImage.Height;
+
+    PixelF* pTransformedPixels = new PixelF[pixelCount];
+    memset(pTransformedPixels, 0, sizeof(PixelF) * pixelCount);
+    {
+        for (int v = 0; v < mBufferedImage.Height; ++v)
+        {
+            for (int u = 0; u < mBufferedImage.Width; ++u)
+            {
+                PixelF resultPixel = { 0, };
+
+                std::complex<float> fuv[COLOR_COUNT] = { 0, };
+                for (int y = 0; y < mBufferedImage.Height; ++y)
+                {
+                    for (int x = 0; x < mBufferedImage.Width; ++x)
+                    {
+                        const int index = mBufferedImage.convertToIndex(x, y);
+                        const PixelF& pixel = mpNormalizedPixels[index];
+
+                        const float imaginaryCoeff = -2 * PI * ((x * u) / static_cast<float>(mBufferedImage.Width) + (y * v) / static_cast<float>(mBufferedImage.Height));
+                        std::complex<float> exponent(0, imaginaryCoeff);
+
+                        for (int i = 0; i < COLOR_COUNT; ++i)
+                        {
+                            fuv[i] += pixel.subPixels[i] * std::exp(exponent);
+                        }
+                    }
+                }
+
+                for (int i = 0; i < COLOR_COUNT; ++i)
+                {
+                    resultPixel.subPixels[i] = std::log(1 + std::abs(fuv[i]));
+                }
+                resultPixel.rgba.a = 1.f;
+
+                const int shiftedU = (u + mBufferedImage.Width / 2) % mBufferedImage.Width;
+                const int shiftedV = (v + mBufferedImage.Height / 2) % mBufferedImage.Height;
+
+                const int shiftedIndex = mBufferedImage.convertToIndex(shiftedU, shiftedV);
+
+                pTransformedPixels[shiftedIndex] = resultPixel;
+            }
+        }
+
+        PixelF* pTmp = mpNormalizedPixels;
+        mpNormalizedPixels = pTransformedPixels;
+        pTransformedPixels = pTmp;
+    }
+    delete[] pTransformedPixels;
+
+    float minVal = FLT_MAX;
+    float maxVal = FLT_MIN;
+
+    for (int i = 0; i < pixelCount; ++i)
+    {
+        for (int c = 0; c < COLOR_COUNT; ++c)
+        {
+            float val = mpNormalizedPixels[i].subPixels[c];
+            if (val > maxVal)
+            {
+                maxVal = val;
+            }
+            else if (val < minVal)
+            {
+                minVal = val;
+            }
+        }
+    }
+
+    for (int i = 0; i < pixelCount; ++i)
+    {
+        for (int c = 0; c < COLOR_COUNT; ++c)
+        {
+            ASSERT(maxVal - minVal > FLT_EPSILON);
+            mpNormalizedPixels[i].subPixels[c] = (mpNormalizedPixels[i].subPixels[c] - minVal) / (maxVal - minVal);
+        }
+    }
+}
+
 void ImageProcessor::storeResult()
 {
     for (int i = 0; i < mBufferedImage.Width * mBufferedImage.Height; ++i)
     {
-        const PixelF& pixel = mNormalizedPixels[i];
+        const PixelF& pixel = mpNormalizedPixels[i];
 
         Pixel& resultPixel = mResultImage.pRawPixels[i];
         for (int color = 0; color < COLOR_COUNT; ++color)

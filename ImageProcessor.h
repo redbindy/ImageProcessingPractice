@@ -8,6 +8,7 @@
 #include <implot.h>
 
 #include <cmath>
+#include <complex>
 
 #include "Debug.h"
 #include "Image.h"
@@ -47,6 +48,9 @@ private:
         HISTOGRAM_PROCESSING_EQUALIZATION = 1 << 3,
         HISTOGRAM_PROCESSING_MATCHING = 1 << 4,
 
+        // Transform
+        TRANSFORM_FOURIER = 1 << 5,
+
         // Mask
         MASK_HISTOGRAM_PROCESSING = HISTOGRAM_PROCESSING_EQUALIZATION | HISTOGRAM_PROCESSING_MATCHING
     };
@@ -68,7 +72,13 @@ private:
 
             // Adjustment
             uint32_t restoring : 1;
-            uint32_t reserved : 26;
+            uint32_t adjustment : 1;
+
+            // Transform
+            uint32_t fourier : 1;
+
+            // reserved
+            uint32_t reserved : 24;
         } bits;
 
         struct
@@ -76,8 +86,10 @@ private:
             uint32_t hardwareAcceleration : 2;
             uint32_t mode : 1;
             uint32_t histogramProcessing : 2;
-            uint32_t restoring : 1;
-            uint32_t adjustment : 26;
+            uint32_t adjustment : 2;
+            uint32_t transform : 1;
+
+            uint32_t reserved : 24;
         } partition;
 
         uint32_t flags;
@@ -90,7 +102,7 @@ private:
     Image mOriginalImage;
 
     Image mBufferedImage;
-    PixelF* mNormalizedPixels;
+    PixelF* mpNormalizedPixels;
 
     Image mResultImage;
 
@@ -122,6 +134,7 @@ private:
 
     void normalize();
     void modifyBrightness();
+    void transformFourier();
     void storeResult();
 };
 
