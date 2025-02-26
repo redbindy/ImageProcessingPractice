@@ -12,6 +12,7 @@ ImageProcessor::ImageProcessor()
     , mGammaScaler(DEFAULT_BRIGHTNESS_RATIO_F)
     , mFlags({ 0, })
     , mDirtyFlags({ 0, })
+    , mRefImagePath { '\0', }
 {
     ImPlot::CreateContext();
 }
@@ -174,10 +175,9 @@ void ImageProcessor::DrawControlPanel()
             nextFlags.bits.fourier = false;
 
             mDirtyFlags.partition.transform += ImGui::RadioButton("None", reinterpret_cast<int*>(&mFlags.flags), nextFlags.flags);
-            ImGui::SameLine();
 
             nextFlags.bits.fourier = true;
-            mDirtyFlags.bits.fourier |= ImGui::RadioButton("Fourier", reinterpret_cast<int*>(&mFlags.flags), nextFlags.flags);
+            mDirtyFlags.bits.fourier |= ImGui::RadioButton("Fast Fourier(Only 2^n * 2^n size image)", reinterpret_cast<int*>(&mFlags.flags), nextFlags.flags);
         }
         ImGui::EndGroup();
     }
@@ -188,6 +188,7 @@ void ImageProcessor::restoreDefaultAdjustment()
 {
     mResultImage = mBufferedImage;
 
+    mFlags.partition.transform = EUIConstant::NONE;
     mDirtyFlags.flags = EUIConstant::NONE;
 
     mBrightnessRatio = DEFAULT_BRIGHTNESS_RATIO_F;
@@ -336,6 +337,55 @@ void ImageProcessor::modifyBrightness()
     }
 }
 
+void ImageProcessor::transformFastFourier(std::complex<float>* const outRow, const int rowSize)
+{
+    ASSERT(rowSize > 0);
+    ASSERT((rowSize & (rowSize - 1)) == 0); // check 2^n
+
+    int j = 0;
+    for (int i = 1; i < rowSize; ++i)
+    {
+        int bit = rowSize / 2;
+
+        while (j >= bit)
+        {
+            j -= bit;
+            bit >>= 1;
+        }
+        j += bit;
+
+        if (i < j)
+        {
+            std::swap(outRow[i], outRow[j]);
+        }
+    }
+
+    constexpr float PI = 3.14159f;
+
+    for (int k = 1; k < rowSize; k <<= 1)
+    {
+        const float angle = -PI / k;
+
+        const std::complex<float> weight(cos(angle), sin(angle));
+
+        for (int i = 0; i < rowSize; i += k * 2)
+        {
+            std::complex<float> z(1, 0);
+
+            for (int j = 0; j < k; ++j)
+            {
+                const std::complex<float> even = outRow[i + j];
+                const std::complex<float> odd = outRow[i + j + k];
+
+                outRow[i + j] = even + z * odd;
+                outRow[i + j + k] = even - z * odd;
+
+                z *= weight;
+            }
+        }
+    }
+}
+
 void ImageProcessor::transformFourier()
 {
     if (!mFlags.bits.fourier)
@@ -343,85 +393,97 @@ void ImageProcessor::transformFourier()
         return;
     }
 
-    constexpr float PI = 3.141592f;
-
     const int pixelCount = mBufferedImage.Width * mBufferedImage.Height;
-
-    PixelF* pTransformedPixels = new PixelF[pixelCount];
-    memset(pTransformedPixels, 0, sizeof(PixelF) * pixelCount);
+    if ((pixelCount & (pixelCount - 1)) != 0)
     {
-        for (int v = 0; v < mBufferedImage.Height; ++v)
-        {
-            for (int u = 0; u < mBufferedImage.Width; ++u)
-            {
-                PixelF resultPixel = { 0, };
+        mFlags.bits.fourier = false;
+        return;
+    }
 
-                std::complex<float> fuv[COLOR_COUNT] = { 0, };
-                for (int y = 0; y < mBufferedImage.Height; ++y)
+    std::complex<float>* const pComplexMatrix = new std::complex<float>[pixelCount * COLOR_COUNT];
+    {
+        std::complex<float>* const pComplexRGB[COLOR_COUNT] = {
+            pComplexMatrix,
+            pComplexMatrix + pixelCount,
+            pComplexMatrix + pixelCount * 2
+        };
+
+        for (int y = 0; y < mBufferedImage.Height; ++y)
+        {
+            const int begin = y * mBufferedImage.Width;
+            for (int x = 0; x < mBufferedImage.Width; ++x)
+            {
+                const PixelF& pixel = mpNormalizedPixels[begin + x];
+
+                for (int color = 0; color < COLOR_COUNT; ++color)
                 {
-                    for (int x = 0; x < mBufferedImage.Width; ++x)
+                    pComplexRGB[color][begin + x] = std::complex<float>(pixel.subPixels[color], 0);
+                }
+            }
+
+            for (int color = 0; color < COLOR_COUNT; ++color)
+            {
+                transformFastFourier(pComplexRGB[color] + begin, mBufferedImage.Width);
+            }
+        }
+
+        float minValue = FLT_MAX;
+        float maxValue = FLT_MIN;
+
+        std::complex<float>* const pBuffer = new std::complex<float>[mBufferedImage.Height];
+        {
+            for (int x = 0; x < mBufferedImage.Width; ++x)
+            {
+                for (int color = 0; color < COLOR_COUNT; ++color)
+                {
+                    for (int y = 0; y < mBufferedImage.Height; ++y)
                     {
                         const int index = mBufferedImage.convertToIndex(x, y);
-                        const PixelF& pixel = mpNormalizedPixels[index];
 
-                        const float imaginaryCoeff = -2 * PI * ((x * u) / static_cast<float>(mBufferedImage.Width) + (y * v) / static_cast<float>(mBufferedImage.Height));
-                        std::complex<float> exponent(0, imaginaryCoeff);
+                        pBuffer[y] = pComplexRGB[color][index];
+                    }
 
-                        for (int i = 0; i < COLOR_COUNT; ++i)
+                    transformFastFourier(pBuffer, mBufferedImage.Height);
+
+                    for (int y = 0; y < mBufferedImage.Height; ++y)
+                    {
+                        const int index = mBufferedImage.convertToIndex(x, y);
+
+                        const float result = std::log(std::abs(pBuffer[y]));
+                        if (result < minValue)
                         {
-                            fuv[i] += pixel.subPixels[i] * std::exp(exponent);
+                            minValue = result;
                         }
+
+                        if (result > maxValue)
+                        {
+                            maxValue = result;
+                        }
+
+                        const int shiftedU = (x + mBufferedImage.Width / 2) % mBufferedImage.Width;
+                        const int shiftedV = (y + mBufferedImage.Height / 2) % mBufferedImage.Height;
+
+                        const int shiftedIndex = mBufferedImage.convertToIndex(shiftedU, shiftedV);
+
+                        mpNormalizedPixels[shiftedIndex].subPixels[color] = result;
                     }
                 }
-
-                for (int i = 0; i < COLOR_COUNT; ++i)
-                {
-                    resultPixel.subPixels[i] = std::log(1 + std::abs(fuv[i]));
-                }
-                resultPixel.rgba.a = 1.f;
-
-                const int shiftedU = (u + mBufferedImage.Width / 2) % mBufferedImage.Width;
-                const int shiftedV = (v + mBufferedImage.Height / 2) % mBufferedImage.Height;
-
-                const int shiftedIndex = mBufferedImage.convertToIndex(shiftedU, shiftedV);
-
-                pTransformedPixels[shiftedIndex] = resultPixel;
             }
         }
+        delete[] pBuffer;
 
-        PixelF* pTmp = mpNormalizedPixels;
-        mpNormalizedPixels = pTransformedPixels;
-        pTransformedPixels = pTmp;
-    }
-    delete[] pTransformedPixels;
-
-    float minVal = FLT_MAX;
-    float maxVal = FLT_MIN;
-
-    for (int i = 0; i < pixelCount; ++i)
-    {
-        for (int c = 0; c < COLOR_COUNT; ++c)
+        for (int i = 0; i < pixelCount; ++i)
         {
-            float val = mpNormalizedPixels[i].subPixels[c];
-            if (val > maxVal)
-            {
-                maxVal = val;
-            }
-            else if (val < minVal)
-            {
-                minVal = val;
-            }
-        }
-    }
+            ASSERT(std::abs(maxValue - minValue) > FLT_EPSILON);
 
-    for (int i = 0; i < pixelCount; ++i)
-    {
-        for (int c = 0; c < COLOR_COUNT; ++c)
-        {
-            ASSERT(maxVal - minVal > FLT_EPSILON);
-            mpNormalizedPixels[i].subPixels[c] = (mpNormalizedPixels[i].subPixels[c] - minVal) / (maxVal - minVal);
+            PixelF& pixel = mpNormalizedPixels[i];
+            for (int color = 0; color < COLOR_COUNT; ++color)
+            {
+                pixel.subPixels[color] = (pixel.subPixels[color] - minValue) / (maxValue - minValue);
+            }
         }
     }
+    delete[] pComplexMatrix;
 }
 
 void ImageProcessor::storeResult()

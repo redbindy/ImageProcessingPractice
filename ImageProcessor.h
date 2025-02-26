@@ -134,6 +134,7 @@ private:
 
     void normalize();
     void modifyBrightness();
+    void transformFastFourier(std::complex<float>* const outRow, const int rowSize);
     void transformFourier();
     void storeResult();
 };
